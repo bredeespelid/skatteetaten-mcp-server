@@ -7,7 +7,7 @@ Den logger ikke inn og henter ingen personlige skatteopplysninger.
 
 | Verktøy | Gjør |
 | --- | --- |
-| `sok_skatteetaten` | Søker etter sider på skatteetaten.no, med kuratert reserve |
+| `sok_skatteetaten` | Søker i en egen indeks over skatteetaten.no, som bygges ved oppstart (ca. 5–10 min) |
 | `les_side` | Henter ren tekst fra en side, med paginering |
 | `hent_sats` | Henter en satsside (f.eks. `formuesverdi-bolig`) for et år |
 | `les_skatte_abc` | Henter et kapittel i Skatte-ABC (f.eks. `B-17`) |

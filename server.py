@@ -2,7 +2,7 @@
 Skatteetaten MCP – søk og les i offentlige sider fra Skatteetaten.
 
 Verktøy:
-  - sok_skatteetaten:  søk i skatteetaten.no (via åpen søkemotor, med innebygd reserve)
+  - sok_skatteetaten:  søk i en egen indeks over skatteetaten.no (bygges ved oppstart)
   - les_side:          hent ren tekst fra en side på skatteetaten.no
   - hent_sats:         hent en side under skatteetaten.no/satser for et gitt år
   - les_skatte_abc:    hent et kapittel i Skatte-ABC (f.eks. "B-17")
@@ -17,7 +17,8 @@ from __future__ import annotations
 import os
 import re
 import time
-from urllib.parse import parse_qs, quote, unquote, urlparse
+import threading
+from urllib.parse import parse_qs, quote, unquote, urljoin, urldefrag, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -252,41 +253,100 @@ def _curated_matches(query: str, limit: int) -> list[dict]:
     ]
 
 
-def _ddg_search(query: str, limit: int) -> list[dict]:
-    r = _client.post(
-        "https://html.duckduckgo.com/html/",
-        data={"q": f"site:skatteetaten.no {query}", "kl": "no-no"},
-        headers={"Referer": "https://html.duckduckgo.com/"},
-    )
-    r.raise_for_status()
-    soup = BeautifulSoup(r.text, "html.parser")
-    out, seen = [], set()
-    for res in soup.select(".result"):
-        a = res.select_one("a.result__a")
-        if not a or not a.get("href"):
-            continue
-        href = a["href"]
-        if "uddg=" in href:
-            href = unquote(parse_qs(urlparse(href).query).get("uddg", [href])[0])
-        if href.startswith("//"):
-            href = "https:" + href
-        host = urlparse(href).hostname or ""
-        if not host.endswith("skatteetaten.no") or href in seen:
-            continue
-        seen.add(href)
-        snip = res.select_one(".result__snippet")
-        out.append(
-            {
-                "tittel": a.get_text(" ", strip=True),
-                "url": href,
-                "utdrag": snip.get_text(" ", strip=True) if snip else "",
-                "kilde": "søkemotor",
-            }
-        )
-        if len(out) >= limit:
-            break
-    return out
+# ---------------------------------------------------------------------------
+# Egen søkeindeks (crawler offentlige sider, respekterer robots.txt)
+# ---------------------------------------------------------------------------
 
+SEED_URLS = [s["url"] for s in VIKTIGE_SIDER if "www.skatteetaten.no" in s["url"]] + [
+    "https://www.skatteetaten.no/person/skatt/",
+    "https://www.skatteetaten.no/person/skatt/hjelp-til-riktig-skatt/",
+    "https://www.skatteetaten.no/person/skatt/hjelp-til-riktig-skatt/bolig-og-eiendeler/",
+    "https://www.skatteetaten.no/person/til-fra-norge/",
+    "https://www.skatteetaten.no/person/folkeregister/",
+    "https://www.skatteetaten.no/person/skatt/skattemelding/",
+    "https://www.skatteetaten.no/person/skatt/skattekort/",
+    "https://www.skatteetaten.no/person/avgifter/dokumentavgift/",
+    "https://www.skatteetaten.no/satser/",
+]
+CRAWL_PREFIXES = ("/person/", "/satser/", "/formuesverdi", "/rettskilder/type/handboker/skatte-abc/gjeldende/")
+MAX_PAGES = int(os.environ.get("MAX_PAGES", "700"))
+_index: dict[str, dict] = {}
+_index_status = {"ferdig": False, "sider": 0}
+
+
+def _norm(u: str) -> str | None:
+    u = urldefrag(u)[0]
+    p = urlparse(u)
+    if p.hostname not in ("www.skatteetaten.no", "skatteetaten.no"):
+        return None
+    path = p.path
+    low = path.lower()
+    if low.startswith(DISALLOWED_PREFIXES) or low.startswith(("/en/", "/nn/", "/se/")):
+        return None
+    if not low.startswith(CRAWL_PREFIXES):
+        return None
+    if re.search(r"\.(pdf|docx?|xlsx?|png|jpe?g|zip)$", low):
+        return None
+    if not path.endswith("/") and "." not in path.rsplit("/", 1)[-1]:
+        path += "/"
+    q = ("?" + p.query) if p.query and "year=" in p.query else ""
+    return f"https://www.skatteetaten.no{path}{q}"
+
+
+def _crawl() -> None:
+    queue = [u for u in (_norm(x) for x in SEED_URLS) if u]
+    seen = set(queue)
+    while queue and len(_index) < MAX_PAGES:
+        url = queue.pop(0)
+        try:
+            html = _get(url)
+        except Exception:  # noqa: BLE001
+            continue
+        soup = BeautifulSoup(html, "html.parser")
+        for a in soup.find_all("a", href=True):
+            n = _norm(urljoin(url, a["href"]))
+            if n and n not in seen:
+                seen.add(n)
+                queue.append(n)
+        title, text = _extract(html)
+        heads = " ".join(re.findall(r"^#+ (.+)$", text, flags=re.M))
+        _index[url] = {
+            "tittel": title or url,
+            "overskrifter": heads[:600],
+            "tekst": text[:4000],
+        }
+        _index_status["sider"] = len(_index)
+        time.sleep(0.25)
+    _index_status["ferdig"] = True
+    print(f"INDEKS ferdig: {len(_index)} sider", flush=True)
+
+
+def _ord(s: str) -> list[str]:
+    return [w for w in re.findall(r"\w+", s.lower()) if len(w) > 2]
+
+
+def _index_search(query: str, limit: int) -> list[dict]:
+    q = _ord(query)
+    if not q:
+        return []
+    scored = []
+    for url, d in _index.items():
+        t, h, x, u = d["tittel"].lower(), d["overskrifter"].lower(), d["tekst"].lower(), url.lower()
+        score = 0.0
+        for w in q:
+            score += 6 * (w in t) + 3 * (w in h) + 2 * (w in u) + min(x.count(w), 5) * 0.5
+        if score > 0 and all(w in t + h + x + u for w in q):
+            score += 5
+        if score:
+            scored.append((score, url, d))
+    scored.sort(key=lambda z: -z[0])
+    out = []
+    for score, url, d in scored[:limit]:
+        tekst = d["tekst"].replace("\n", " ")
+        pos = min((tekst.lower().find(w) for w in q if w in tekst.lower()), default=0)
+        utdrag = tekst[max(0, pos - 80) : pos + 220].strip()
+        out.append({"tittel": d["tittel"], "url": url, "utdrag": utdrag, "kilde": "indeks"})
+    return out
 
 # ---------------------------------------------------------------------------
 # MCP-server
@@ -312,20 +372,17 @@ def sok_skatteetaten(sporsmal: str, maks_treff: int = 8) -> dict:
     """Søk etter sider på skatteetaten.no. Gi stikkord på norsk, f.eks. 'sekundærbolig formuesverdi'
     eller 'skattemessig emigrasjon 61 dager'. Returnerer titler, lenker og utdrag. Les en side med les_side."""
     maks_treff = max(1, min(maks_treff, 15))
-    treff, feil = [], None
-    try:
-        treff = _ddg_search(sporsmal, maks_treff)
-    except Exception as e:  # noqa: BLE001
-        feil = f"Søkemotoren svarte ikke ({type(e).__name__})."
-    kuratert = _curated_matches(sporsmal, 5)
-    urls = {t["url"].rstrip("/") for t in treff}
-    ekstra = [k for k in kuratert if k["url"].rstrip("/") not in urls]
-    return {
-        "sporsmal": sporsmal,
-        "treff": treff + ekstra[: max(0, maks_treff - len(treff))] if treff else kuratert,
-        "merknad": feil
-        or ("Ingen treff fra søkemotoren, viser kuratert liste." if not treff else None),
-    }
+    treff = _index_search(sporsmal, maks_treff)
+    sett = {t["url"].rstrip("/") for t in treff}
+    for k in _curated_matches(sporsmal, 5):
+        if len(treff) >= maks_treff:
+            break
+        if k["url"].rstrip("/") not in sett:
+            treff.append(k)
+    merknad = None
+    if not _index_status["ferdig"]:
+        merknad = f"Søkeindeksen bygges fortsatt ({_index_status['sider']} sider så langt). Prøv igjen om litt for flere treff."
+    return {"sporsmal": sporsmal, "treff": treff, "merknad": merknad}
 
 
 @mcp.tool()
@@ -353,13 +410,13 @@ def hent_sats(sats: str, aar: int | None = None) -> dict:
     if not slug:
         try:
             soup = BeautifulSoup(_get(url), "html.parser")
-            lenker = sorted(
-                {
-                    (a.get_text(" ", strip=True), "https://www.skatteetaten.no" + a["href"].split("?")[0])
-                    for a in soup.select("a[href^='/satser/']")
-                    if a.get_text(strip=True) and a["href"].rstrip("/") != "/satser"
-                }
-            )
+            lenker = set()
+            for a in soup.find_all("a", href=True):
+                full = urljoin(url, a["href"]).split("?")[0]
+                p = urlparse(full)
+                if p.hostname and p.hostname.endswith("skatteetaten.no") and p.path.startswith("/satser/") and p.path.rstrip("/") != "/satser" and a.get_text(strip=True):
+                    lenker.add((a.get_text(" ", strip=True), full))
+            lenker = sorted(lenker)
             return {"satser": [{"navn": n, "url": u} for n, u in lenker]}
         except Exception as e:  # noqa: BLE001
             return {"feil": f"Kunne ikke hente satsoversikten ({type(e).__name__})."}
@@ -399,6 +456,10 @@ async def health(_: Request):
     return PlainTextResponse("ok")
 
 
+async def status(_: Request):
+    return JSONResponse(_index_status)
+
+
 async def test_search(request: Request):
     q = request.query_params.get("q", "sekundærbolig")
     return JSONResponse(sok_skatteetaten(q, 5))
@@ -413,11 +474,14 @@ async def test_page(request: Request):
 
 
 app = mcp.streamable_http_app()
+if os.environ.get("CRAWL", "1") == "1":
+    threading.Thread(target=_crawl, daemon=True).start()
 app.router.routes.extend(
     [
         Route("/", health),
         Route("/health", health),
         Route("/test/sok", test_search),
+        Route("/status", status),
         Route("/test/side", test_page),
     ]
 )
@@ -425,7 +489,11 @@ app.router.routes.extend(
 def _selvtest() -> None:
     """Kjøres i bakgrunnen ved oppstart og skriver resultatet til loggen."""
     import json as _json
-    time.sleep(5)
+    for _ in range(120):
+        if _index_status["ferdig"]:
+            break
+        time.sleep(5)
+    print("SELVTEST indeks:", _index_status, flush=True)
     try:
         r = sok_skatteetaten("sekundærbolig formuesverdi", 5)
         print("SELVTEST sok:", _json.dumps([(t["kilde"], t["url"]) for t in r["treff"]], ensure_ascii=False), r.get("merknad"), flush=True)
@@ -441,8 +509,6 @@ def _selvtest() -> None:
 
 
 if __name__ == "__main__":
-    import threading
-
     import uvicorn
 
     if os.environ.get("SELVTEST", "1") == "1":
