@@ -289,6 +289,8 @@ def _norm(u: str) -> str | None:
         return None
     if not low.startswith(CRAWL_PREFIXES):
         return None
+    if "/~/" in low or "/link/" in low or low.endswith(".aspx"):
+        return None
     if re.search(r"\.(pdf|docx?|xlsx?|png|jpe?g|zip)$", low):
         return None
     if not path.endswith("/") and "." not in path.rsplit("/", 1)[-1]:
