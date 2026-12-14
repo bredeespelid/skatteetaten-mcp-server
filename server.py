@@ -14,7 +14,10 @@ Tjenesten henter bare offentlige sider og respekterer robots.txt
 
 from __future__ import annotations
 
+import json
 import os
+import sys
+from pathlib import Path
 import re
 import time
 import threading
@@ -299,6 +302,35 @@ def _norm(u: str) -> str | None:
     return f"https://www.skatteetaten.no{path}{q}"
 
 
+INDEX_FILE = Path(os.environ.get("INDEX_FILE", Path(__file__).with_name("index.json")))
+INDEX_MAX_AGE_DAYS = int(os.environ.get("INDEX_MAX_AGE_DAYS", "30"))
+
+
+def _save_index() -> None:
+    try:
+        INDEX_FILE.write_text(json.dumps({"laget": time.time(), "sider": _index}, ensure_ascii=False))
+    except OSError as e:
+        print("Kunne ikke lagre indeksen:", e, file=sys.stderr, flush=True)
+
+
+def _load_index() -> bool:
+    try:
+        data = json.loads(INDEX_FILE.read_text())
+    except (OSError, ValueError):
+        return False
+    if time.time() - data.get("laget", 0) > INDEX_MAX_AGE_DAYS * 86400:
+        return False
+    _index.update(data.get("sider", {}))
+    _index_status.update(ferdig=True, sider=len(_index))
+    return bool(_index)
+
+
+def _start_index() -> None:
+    """Laster lagret indeks hvis den er fersk, ellers bygges den i bakgrunnen."""
+    if not _load_index():
+        threading.Thread(target=_crawl, daemon=True).start()
+
+
 def _crawl() -> None:
     queue = [u for u in (_norm(x) for x in SEED_URLS) if u]
     seen = set(queue)
@@ -324,7 +356,8 @@ def _crawl() -> None:
         _index_status["sider"] = len(_index)
         time.sleep(0.25)
     _index_status["ferdig"] = True
-    print(f"INDEKS ferdig: {len(_index)} sider", flush=True)
+    print(f"INDEKS ferdig: {len(_index)} sider", file=sys.stderr, flush=True)
+    _save_index()
 
 
 def _ord(s: str) -> list[str]:
@@ -480,8 +513,8 @@ async def test_page(request: Request):
 
 
 app = mcp.streamable_http_app()
-if os.environ.get("CRAWL", "1") == "1":
-    threading.Thread(target=_crawl, daemon=True).start()
+if os.environ.get("CRAWL", "1") == "1" and "--stdio" not in sys.argv:
+    _start_index()
 app.router.routes.extend(
     [
         Route("/", health),
@@ -499,22 +532,28 @@ def _selvtest() -> None:
         if _index_status["ferdig"]:
             break
         time.sleep(5)
-    print("SELVTEST indeks:", _index_status, flush=True)
+    print("SELVTEST indeks:", _index_status, file=sys.stderr, flush=True)
     try:
         r = sok_skatteetaten("sekundærbolig formuesverdi", 5)
-        print("SELVTEST sok:", _json.dumps([(t["kilde"], t["url"]) for t in r["treff"]], ensure_ascii=False), r.get("merknad"), flush=True)
+        print("SELVTEST sok:", _json.dumps([(t["kilde"], t["url"]) for t in r["treff"]], ensure_ascii=False), r.get("merknad"), file=sys.stderr, flush=True)
     except Exception as e:  # noqa: BLE001
-        print("SELVTEST sok feilet:", repr(e), flush=True)
+        print("SELVTEST sok feilet:", repr(e), file=sys.stderr, flush=True)
     for u in ("https://www.skatteetaten.no/satser/formuesverdi-bolig/",):
         r = les_side(u, 0, 400)
-        print("SELVTEST side:", r.get("tittel"), r.get("total_lengde"), (r.get("tekst") or "")[:300].replace("\n", " | "), r.get("feil"), flush=True)
+        print("SELVTEST side:", r.get("tittel"), r.get("total_lengde"), (r.get("tekst") or "")[:300].replace("\n", " | "), r.get("feil"), file=sys.stderr, flush=True)
     r = les_skatte_abc("B-17", 0, 300)
-    print("SELVTEST abc:", r.get("tittel"), r.get("total_lengde"), (r.get("tekst") or "")[:200].replace("\n", " | "), r.get("feil"), flush=True)
+    print("SELVTEST abc:", r.get("tittel"), r.get("total_lengde"), (r.get("tekst") or "")[:200].replace("\n", " | "), r.get("feil"), file=sys.stderr, flush=True)
     r = hent_sats("")
-    print("SELVTEST satser:", len(r.get("satser", [])), r.get("feil"), flush=True)
+    print("SELVTEST satser:", len(r.get("satser", [])), r.get("feil"), file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":
+    if "--stdio" in sys.argv:
+        # Lokal bruk, f.eks. i Claude Code eller Claude Desktop
+        _start_index()
+        mcp.run("stdio")
+        raise SystemExit(0)
+
     import uvicorn
 
     if os.environ.get("SELVTEST", "1") == "1":
