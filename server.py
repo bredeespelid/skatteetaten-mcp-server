@@ -422,7 +422,30 @@ app.router.routes.extend(
     ]
 )
 
+def _selvtest() -> None:
+    """Kjøres i bakgrunnen ved oppstart og skriver resultatet til loggen."""
+    import json as _json
+    time.sleep(5)
+    try:
+        r = sok_skatteetaten("sekundærbolig formuesverdi", 5)
+        print("SELVTEST sok:", _json.dumps([(t["kilde"], t["url"]) for t in r["treff"]], ensure_ascii=False), r.get("merknad"), flush=True)
+    except Exception as e:  # noqa: BLE001
+        print("SELVTEST sok feilet:", repr(e), flush=True)
+    for u in ("https://www.skatteetaten.no/satser/formuesverdi-bolig/",):
+        r = les_side(u, 0, 400)
+        print("SELVTEST side:", r.get("tittel"), r.get("total_lengde"), (r.get("tekst") or "")[:300].replace("\n", " | "), r.get("feil"), flush=True)
+    r = les_skatte_abc("B-17", 0, 300)
+    print("SELVTEST abc:", r.get("tittel"), r.get("total_lengde"), (r.get("tekst") or "")[:200].replace("\n", " | "), r.get("feil"), flush=True)
+    r = hent_sats("")
+    print("SELVTEST satser:", len(r.get("satser", [])), r.get("feil"), flush=True)
+
+
 if __name__ == "__main__":
+    import threading
+
     import uvicorn
+
+    if os.environ.get("SELVTEST", "1") == "1":
+        threading.Thread(target=_selvtest, daemon=True).start()
 
     uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
