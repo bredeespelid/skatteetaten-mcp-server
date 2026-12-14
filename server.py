@@ -20,6 +20,8 @@ import time
 import threading
 from urllib.parse import parse_qs, quote, unquote, urljoin, urldefrag, urlparse
 
+import logging
+
 import httpx
 from bs4 import BeautifulSoup
 from mcp.server.fastmcp import FastMCP
@@ -27,6 +29,8 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 USER_AGENT = (
     "skatteetaten-mcp/1.0 (privat oppslagsverktoy; "
@@ -268,7 +272,7 @@ SEED_URLS = [s["url"] for s in VIKTIGE_SIDER if "www.skatteetaten.no" in s["url"
     "https://www.skatteetaten.no/person/avgifter/dokumentavgift/",
     "https://www.skatteetaten.no/satser/",
 ]
-CRAWL_PREFIXES = ("/person/", "/satser/", "/formuesverdi", "/rettskilder/type/handboker/skatte-abc/gjeldende/")
+CRAWL_PREFIXES = ("/person/", "/satser/", "/formuesverdi")
 MAX_PAGES = int(os.environ.get("MAX_PAGES", "700"))
 _index: dict[str, dict] = {}
 _index_status = {"ferdig": False, "sider": 0}
